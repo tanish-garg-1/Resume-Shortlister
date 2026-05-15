@@ -1,0 +1,1202 @@
+================================================================================
+MEGA PROMPT — AI-POWERED RESUME SHORTLISTER
+Build this project exactly as described below, file by file.
+================================================================================
+
+────────────────────────────────────────────────────────────────────────────────
+SECTION 1 — PROJECT OVERVIEW
+────────────────────────────────────────────────────────────────────────────────
+
+Build a web application called "Resume Shortlister" that allows a recruiter or
+hiring manager to upload 2–10 PDF resumes, provide a company name, job profile,
+and desired shortlist count, and receive an AI-powered ranked shortlist with
+detailed per-parameter scoring, strengths, gaps, and an Excel export.
+
+The app is NOT a generic resume parser. Every run is contextual — the LLM
+generates custom evaluation parameters for the specific company and role using
+web-researched context, then scores all resumes simultaneously in a single batch
+call so candidates are ranked relative to each other (not independently).
+
+────────────────────────────────────────────────────────────────────────────────
+SECTION 2 — TECHNOLOGY STACK
+────────────────────────────────────────────────────────────────────────────────
+
+Frontend / UI:
+  - Streamlit (professional dark theme, sidebar layout)
+
+LLM Providers (in fallback order):
+  - Primary:  Groq API — llama-3.3-70b-versatile
+  - Fallback: Google Gemini — gemini-2.5-flash (via google-genai SDK)
+  - Provider switching is automatic and silent on: 429 rate limit, 413 too large,
+    400 decommissioned, or empty response content
+
+Web Search:
+  - Tavily API (TavilyClient) — searches company overview + job role requirements
+
+PDF Processing:
+  - PyMuPDF (imported as fitz) — text extraction, encryption check, page count check
+
+Excel Export:
+  - openpyxl — two-sheet workbook (Summary + Detailed Reasoning)
+
+Testing:
+  - pytest + pytest-mock
+  - All LLM and web search calls are mocked via unittest.mock.patch
+  - 76 tests across 8 test files
+
+Environment:
+  - Python virtual environment
+  - .env file for API keys (python-dotenv)
+  - Docker + docker-compose for containerisation
+
+────────────────────────────────────────────────────────────────────────────────
+SECTION 3 — DIRECTORY STRUCTURE
+────────────────────────────────────────────────────────────────────────────────
+
+resume_shortlister/
+├── app.py
+├── config.py
+├── requirements.txt
+├── .env
+├── .gitignore
+├── Dockerfile
+├── docker-compose.yml
+├── core/
+│   ├── __init__.py
+│   ├── pdf_extractor.py
+│   ├── web_searcher.py
+│   ├── parameter_generator.py
+│   ├── resume_scorer.py
+│   ├── result_builder.py
+│   └── excel_exporter.py
+├── utils/
+│   ├── __init__.py
+│   ├── validators.py
+│   ├── logger.py
+│   └── groq_client.py
+├── ui/
+│   ├── __init__.py
+│   ├── styles.py
+│   └── components.py
+└── tests/
+    ├── __init__.py
+    ├── conftest.py
+    ├── test_validators.py
+    ├── test_pdf_extractor.py
+    ├── test_web_searcher.py
+    ├── test_result_builder.py
+    ├── test_excel_exporter.py
+    ├── test_resume_scorer.py
+    ├── test_parameter_generator.py
+    ├── test_full_pipeline.py
+    └── test_mock_resumes/   ← place real PDF resumes here for integration tests
+
+────────────────────────────────────────────────────────────────────────────────
+SECTION 4 — ENVIRONMENT & CONFIGURATION
+────────────────────────────────────────────────────────────────────────────────
+
+.env file (never commit this):
+  GROQ_API_KEY=your_groq_api_key_here
+  TAVILY_API_KEY=your_tavily_api_key_here
+  GEMINI_API_KEY=your_gemini_api_key_here   ← must be from aistudio.google.com
+
+.gitignore:
+  .env
+  __pycache__/
+  *.pyc
+  resume_shortlister_venv/
+  uploads/
+  *.xlsx
+  .pytest_cache/
+
+requirements.txt:
+  streamlit>=1.32.0
+  groq>=0.5.0
+  pymupdf>=1.24.0
+  tavily-python>=0.3.0
+  openpyxl>=3.1.0
+  python-dotenv>=1.0.0
+  google-genai>=1.0.0
+  pytest>=8.0.0
+  pytest-mock>=3.12.0
+
+config.py:
+  import os
+  from dotenv import load_dotenv
+  load_dotenv()
+
+  GROQ_API_KEY = os.getenv("GROQ_API_KEY")
+  TAVILY_API_KEY = os.getenv("TAVILY_API_KEY")
+  GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
+
+  RESUME_CHAR_LIMIT = 2000   # chars per resume in batch prompt; keeps total under ~6000 tokens
+
+  GROQ_MODEL = "llama-3.3-70b-versatile"
+  GROQ_FALLBACK_MODELS = []   # add more Groq models here if needed
+  GEMINI_MODEL = "gemini-2.5-flash"
+
+  MIN_RESUMES = 2
+  MAX_RESUMES = 10
+
+  APP_TITLE = "Resume Shortlister"
+  APP_ICON = "📋"
+
+────────────────────────────────────────────────────────────────────────────────
+SECTION 5 — UTILS
+────────────────────────────────────────────────────────────────────────────────
+
+━━━ utils/logger.py ━━━
+
+All terminal output goes through this module. Never use print() directly outside
+of this file. Every function prints a boxed checkpoint header.
+
+  import traceback
+  from datetime import datetime
+
+  def _header(label):
+      line = "=" * 60
+      return f"\n{line}\n[CHECKPOINT] {label}\n{line}"
+
+  def log_checkpoint(step, details=None):
+      print(_header(step))
+      if details:
+          for key, value in details.items():
+              print(f"  {key}: {value}")
+      print(f"  Timestamp: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
+
+  def log_error(step, error, extra=None):
+      print(_header(f"ERROR — {step}"))
+      print(f"  Error Type: {type(error).__name__}")
+      print(f"  Message: {str(error)}")
+      if extra:
+          for key, value in extra.items():
+              print(f"  {key}: {value}")
+      print("  Traceback:")
+      traceback.print_exc()
+      print(f"  Timestamp: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
+
+  def log_pdf_validation(results):
+      print(_header("PDF Validation"))
+      passed = sum(1 for r in results if r["valid"])
+      print(f"  Total files: {len(results)}")
+      print(f"  Passed: {passed}/{len(results)}")
+      for r in results:
+          status = "PASS" if r["valid"] else "FAIL"
+          print(f"  [{status}] {r['filename']}: {r.get('message', 'OK')}")
+
+  def log_web_search(query1, query2, summary):
+      print(_header("Web Search Complete"))
+      print(f"  Query 1: {query1}")
+      print(f"  Query 2: {query2}")
+      print(f"  Result Summary (first 500 chars): {summary[:500]}")
+
+  def log_parameters(parameters):
+      print(_header("Parameters Generated"))
+      total_weight = sum(p["weight"] for p in parameters)
+      for p in parameters:
+          print(f"  - {p['name']}: {p['weight']}%")
+      print(f"  Total Weight: {total_weight}")
+
+  def log_extraction(results):
+      print(_header("PDF Extraction Complete"))
+      for r in results:
+          chars = len(r.get("text", ""))
+          print(f"  - {r['filename']}: {chars} characters extracted")
+
+  def log_score(filename, score, parameter_scores=None):
+      print(_header(f"Scored: {filename}"))
+      print(f"  Overall Score: {score}/100")
+      if parameter_scores:
+          print("  Parameter Breakdown:")
+          for p in parameter_scores:
+              bar = "█" * int(p["score"]) + "░" * (10 - int(p["score"]))
+              print(f"    {p['name']:<35} {bar}  {p['score']}/10")
+
+  def log_export(filepath):
+      print(_header("Excel Export Complete"))
+      print(f"  File: {filepath}")
+
+━━━ utils/validators.py ━━━
+
+  from config import MIN_RESUMES, MAX_RESUMES
+
+  def validate_file_count(num_files):
+      if num_files < MIN_RESUMES:
+          return False, f"Please upload at least {MIN_RESUMES} resumes. You uploaded {num_files}."
+      if num_files > MAX_RESUMES:
+          return False, f"Maximum {MAX_RESUMES} resumes allowed. You uploaded {num_files}."
+      return True, ""
+
+  def validate_shortlist_count(shortlist_count, total_files):
+      if shortlist_count < 1:
+          return False, "Shortlist count must be at least 1."
+      if shortlist_count >= total_files:
+          return False, (
+              f"Shortlist count must be less than total uploaded resumes ({total_files}). "
+              f"Please enter a number between 1 and {total_files - 1}."
+          )
+      return True, ""
+
+  def validate_text_inputs(company_name, job_profile):
+      if not company_name or not company_name.strip():
+          return False, "Company name cannot be empty."
+      if not job_profile or not job_profile.strip():
+          return False, "Job profile cannot be empty."
+      return True, ""
+
+━━━ utils/groq_client.py ━━━
+
+Central LLM caller. All LLM calls in the entire project go through
+chat_with_fallback(). Never instantiate Groq or Gemini clients directly
+in core/ modules.
+
+The fallback chain:
+  1. Try Groq primary model (llama-3.3-70b-versatile)
+  2. Try each model in GROQ_FALLBACK_MODELS (currently empty)
+  3. Try Gemini (gemini-2.5-flash) as the final provider
+
+A model is skipped (not an error) on:
+  - 429 rate_limit_exceeded
+  - 413 Request too large
+  - 400 model_decommissioned / has been decommissioned
+  - Empty content in response (reasoning models like QwQ return empty content)
+
+Reasoning model handling: some models (QwQ, DeepSeek-R1) return thinking
+content in message.content. The clean functions in resume_scorer.py strip
+<think>...</think> blocks. Here we only check for empty content.
+
+  from google import genai
+  from groq import Groq
+  from config import GROQ_API_KEY, GROQ_MODEL, GROQ_FALLBACK_MODELS, GEMINI_API_KEY, GEMINI_MODEL
+  from utils.logger import log_checkpoint
+
+  def chat_with_fallback(messages: list[dict], temperature: float = 0.3) -> str:
+      groq_models = [GROQ_MODEL] + GROQ_FALLBACK_MODELS
+      client = Groq(api_key=GROQ_API_KEY)
+
+      for i, model in enumerate(groq_models):
+          next_label = groq_models[i + 1] if i + 1 < len(groq_models) else f"gemini:{GEMINI_MODEL}"
+          try:
+              response = client.chat.completions.create(
+                  model=model, messages=messages, temperature=temperature,
+              )
+              content = response.choices[0].message.content
+              if not content or not content.strip():
+                  log_checkpoint(f"Switching model — {model} returned empty response",
+                                 {"tried": model, "next": next_label})
+                  continue
+              if i > 0:
+                  log_checkpoint(f"Model Fallback — using {model}",
+                                 {"reason": f"{groq_models[i-1]} unavailable", "fallback": model})
+              return content.strip()
+          except Exception as e:
+              err_str = str(e)
+              is_skippable = (
+                  "429" in err_str or "rate_limit_exceeded" in err_str or "Rate limit" in err_str
+                  or "model_decommissioned" in err_str or "has been decommissioned" in err_str
+                  or "413" in err_str or "Request too large" in err_str
+              )
+              if is_skippable:
+                  log_checkpoint(f"Switching model — {model} unavailable",
+                                 {"tried": model, "next": next_label, "reason": err_str[:120]})
+                  continue
+              raise RuntimeError(f"Groq API error ({model}): {e}") from e
+
+      # Gemini fallback
+      if not GEMINI_API_KEY or GEMINI_API_KEY == "your_gemini_api_key_here":
+          raise RuntimeError(
+              "All Groq models are unavailable and no GEMINI_API_KEY is set. "
+              "Add your Gemini API key to .env to enable the Gemini fallback."
+          )
+      try:
+          log_checkpoint(f"All Groq models exhausted — falling back to Gemini ({GEMINI_MODEL})",
+                         {"models_tried": groq_models})
+          gemini_client = genai.Client(api_key=GEMINI_API_KEY)
+          prompt = "\n".join(m["content"] for m in messages if m["role"] == "user")
+          response = gemini_client.models.generate_content(
+              model=GEMINI_MODEL,
+              contents=prompt,
+              config=genai.types.GenerateContentConfig(temperature=temperature),
+          )
+          return response.text.strip()
+      except Exception as e:
+          raise RuntimeError(f"Gemini API error ({GEMINI_MODEL}): {e}") from e
+
+────────────────────────────────────────────────────────────────────────────────
+SECTION 6 — CORE MODULES
+────────────────────────────────────────────────────────────────────────────────
+
+━━━ core/pdf_extractor.py ━━━
+
+Uses PyMuPDF (fitz). Does NOT use vector databases or RAG — extracts full raw
+text and passes it directly to the LLM.
+
+  import fitz
+  from utils.logger import log_pdf_validation, log_extraction, log_error
+
+  def _extract_text_from_pdf(file_bytes, filename):
+      doc = fitz.open(stream=file_bytes, filetype="pdf")
+      if doc.is_encrypted:
+          raise ValueError(f"'{filename}' is password-protected and cannot be read.")
+      text_parts = []
+      for page in doc:
+          text_parts.append(page.get_text("text"))
+      full_text = "\n".join(text_parts).strip()
+      if not full_text:
+          raise ValueError(f"'{filename}' appears to be empty or contains no extractable text.")
+      return full_text
+
+  def validate_pdfs(uploaded_files):
+      """
+      Validates all uploaded PDFs. Returns (all_valid, results).
+      results is a list of dicts: {filename, valid, message, bytes (if valid)}.
+      Any single invalid file causes all_valid=False. The app blocks until fixed.
+      """
+      results = []
+      for uf in uploaded_files:
+          filename = uf.name
+          try:
+              file_bytes = uf.read()
+              if len(file_bytes) == 0:
+                  raise ValueError(f"'{filename}' is an empty file.")
+              doc = fitz.open(stream=file_bytes, filetype="pdf")
+              if doc.is_encrypted:
+                  raise ValueError(f"'{filename}' is password-protected.")
+              if doc.page_count == 0:
+                  raise ValueError(f"'{filename}' has no pages.")
+              results.append({"filename": filename, "valid": True, "message": "OK", "bytes": file_bytes})
+          except Exception as e:
+              log_error("PDF Validation", e, {"file": filename})
+              results.append({"filename": filename, "valid": False, "message": str(e)})
+      log_pdf_validation(results)
+      all_valid = all(r["valid"] for r in results)
+      return all_valid, results
+
+  def extract_all_texts(validated_results):
+      """
+      Extracts text from all validated PDFs.
+      Returns list of dicts: {filename, display_name, text}.
+      Raises RuntimeError immediately on any failure — no partial results.
+      """
+      extracted = []
+      for r in validated_results:
+          filename = r["filename"]
+          try:
+              text = _extract_text_from_pdf(r["bytes"], filename)
+              display_name = _make_display_name(filename)
+              extracted.append({"filename": filename, "display_name": display_name, "text": text})
+          except Exception as e:
+              log_error("PDF Extraction", e, {"file": filename})
+              raise RuntimeError(f"Failed to extract text from '{filename}': {e}") from e
+      log_extraction(extracted)
+      return extracted
+
+  def _make_display_name(filename):
+      """Converts 'tanish_resume.pdf' -> 'Tanish Resume'"""
+      name = filename.replace(".pdf", "").replace("_", " ").replace("-", " ")
+      return name.title()
+
+━━━ core/web_searcher.py ━━━
+
+Runs two Tavily searches: company overview and job role requirements.
+Results are combined into a single summary string passed to the LLM.
+Terminal only — web search results are NOT shown in the Streamlit UI.
+
+  from tavily import TavilyClient
+  from config import TAVILY_API_KEY
+  from utils.logger import log_web_search, log_error
+
+  def search_company_and_role(company_name, job_profile):
+      if not TAVILY_API_KEY:
+          raise RuntimeError("TAVILY_API_KEY is not set in .env file.")
+      client = TavilyClient(api_key=TAVILY_API_KEY)
+      query1 = f"{company_name} company overview culture values"
+      query2 = f"{job_profile} at {company_name} requirements skills responsibilities"
+      try:
+          result1 = client.search(query=query1, max_results=3)
+          result2 = client.search(query=query2, max_results=3)
+      except Exception as e:
+          log_error("Web Search", e, {"company": company_name, "role": job_profile})
+          raise RuntimeError(f"Tavily web search failed: {e}") from e
+
+      def _extract(res):
+          return " ".join(r.get("content", "") for r in res.get("results", []) if r.get("content"))
+
+      combined = f"Company Info:\n{_extract(result1)}\n\nJob Role Info:\n{_extract(result2)}"
+      log_web_search(query1, query2, combined)
+      return combined
+
+━━━ core/parameter_generator.py ━━━
+
+Generates 12–18 evaluation parameters with weights summing to 100.
+Uses chat_with_fallback (never direct Groq instantiation).
+Retries up to 3 times on JSON parse failure.
+
+MANDATORY parameters (always included):
+  Academic Institution, Academic Performance, Relevant Coursework & Subjects,
+  Certifications & Licenses, Technical Skills & Tools, Work Experience,
+  Companies Worked At, Projects Quality, Internships & Research,
+  Leadership & Responsibilities, Communication & Soft Skills, Cultural Fit
+
+BEYOND mandatory: LLM generates 4–8 more role-specific parameters by asking
+itself 8 deep reasoning questions about what a senior hiring manager at that
+company specifically looks for.
+
+Weight normalization: if LLM returns weights not summing to 100, rescale
+proportionally using integer rounding, adjusting the last parameter to
+compensate for rounding error.
+
+JSON cleaning: strip ```json fences, strip <think>...</think> blocks, then
+extract from first '[' to last ']'.
+
+  import json, re
+  from config import GROQ_API_KEY
+  from utils.logger import log_parameters, log_error
+  from utils.groq_client import chat_with_fallback
+
+  PROMPT_TEMPLATE = """You are a senior HR director and expert technical recruiter.
+
+  Generate a precise evaluation parameter set for shortlisting candidates.
+
+  Company: {company_name}
+  Job Profile: {job_profile}
+  Web Research Summary: {web_summary}
+
+  Instructions:
+  - Generate between 12 and 18 parameters.
+  - MANDATORY parameters you MUST include ALL of:
+      * Academic Institution — quality and reputation of universities attended
+      * Academic Performance — CGPA, GPA, grades, class rank or academic honors
+      * Relevant Coursework & Subjects — subjects studied matching role requirements
+      * Certifications & Licenses — relevant certifications, online courses, licenses
+      * Technical Skills & Tools — tools, languages, frameworks required
+      * Work Experience — total years, relevance, and seniority of past roles
+      * Companies Worked At — prestige, industry relevance, size of past employers
+      * Projects Quality — quality, complexity, relevance, and impact of projects
+      * Internships & Research — relevant internship or research experience
+      * Leadership & Responsibilities — team lead roles, ownership, cross-functional work
+      * Communication & Soft Skills — written, verbal, presentation, teamwork
+      * Cultural Fit — alignment with the specific company's values and culture
+  - Beyond mandatory, generate 4–8 additional role-specific parameters by asking:
+      * What does a senior hiring manager at {company_name} look for that most miss?
+      * What skills separate good from great {job_profile} candidates?
+      * What would immediately impress or disqualify a candidate for this role?
+      * What soft skills or domain knowledge is critical at this company's scale?
+      * What niche certifications, frameworks, or contributions are valued?
+      * Does this role require domain-specific knowledge (finance, bio, legal, etc)?
+      * What proof of work signals validate real ability for this role?
+      * What red flags or green flags are specific to this role?
+  - Assign integer weights summing EXACTLY to 100.
+  - Return ONLY a valid JSON array. No explanation, no markdown.
+
+  Format:
+  [
+    {{"name": "Parameter Name", "weight": 8, "description": "What to look for."}},
+    ...
+  ]"""
+
+  def generate_parameters(company_name, job_profile, web_summary):
+      if not GROQ_API_KEY:
+          raise RuntimeError("GROQ_API_KEY is not set in .env file.")
+      prompt = PROMPT_TEMPLATE.format(
+          company_name=company_name, job_profile=job_profile, web_summary=web_summary
+      )
+      last_error = None
+      for attempt in range(1, 4):
+          try:
+              raw = chat_with_fallback(
+                  messages=[{"role": "user", "content": prompt}], temperature=0.3
+              )
+              raw = _clean_json(raw)
+              parameters = json.loads(raw)
+              parameters = _normalize_weights(parameters)
+              log_parameters(parameters)
+              return parameters
+          except (json.JSONDecodeError, KeyError, ValueError) as e:
+              last_error = e
+              log_error(f"Parameter Generation (attempt {attempt}/3)", e)
+              if attempt == 3:
+                  break
+          except Exception as e:
+              log_error("Parameter Generation", e)
+              raise RuntimeError(f"Failed to generate parameters: {e}") from e
+      raise RuntimeError(f"Failed to generate parameters after 3 attempts: {last_error}") from last_error
+
+  def _clean_json(raw):
+      import re
+      raw = re.sub(r"<think>.*?</think>", "", raw, flags=re.DOTALL).strip()
+      if "```" in raw:
+          lines = raw.split("\n")
+          lines = [l for l in lines if not l.strip().startswith("```")]
+          raw = "\n".join(lines)
+      raw = raw.strip()
+      start = raw.find("[")
+      end = raw.rfind("]")
+      if start != -1 and end != -1 and end > start:
+          raw = raw[start:end + 1]
+      return raw.strip()
+
+  def _normalize_weights(parameters):
+      total = sum(p["weight"] for p in parameters)
+      if total == 0:
+          raise ValueError("LLM returned parameters with zero total weight.")
+      if total != 100:
+          scale = 100 / total
+          running = 0
+          for i, p in enumerate(parameters[:-1]):
+              p["weight"] = round(p["weight"] * scale)
+              running += p["weight"]
+          parameters[-1]["weight"] = 100 - running
+      return parameters
+
+━━━ core/resume_scorer.py ━━━
+
+CRITICAL DESIGN DECISIONS:
+1. All resumes scored in ONE LLM call (batch) so the model ranks them relative
+   to each other — not independently. This prevents score clustering.
+2. Prompt explicitly demands: no two identical scores, minimum 20-point spread
+   between highest and lowest scorer.
+3. Each resume text is truncated to RESUME_CHAR_LIMIT (2000) chars before
+   building the batch prompt to stay within free-tier model token limits.
+4. Reasoning model output (QwQ, DeepSeek-R1) wraps thinking in <think> tags —
+   strip these before attempting JSON extraction.
+5. score_resume() (single resume) is kept only for unit testing. In production,
+   ALWAYS use score_all_resumes().
+6. Retry up to 3 times on JSON parse error only. Any other RuntimeError
+   (LLM provider failure) propagates immediately.
+
+Scoring rubric embedded in prompt:
+  9-10: Exceptional — directly matches or exceeds what the role demands
+  7-8:  Good — meets most requirements with minor gaps
+  5-6:  Average — partially meets requirements, notable gaps
+  3-4:  Below average — significant missing requirements
+  1-2:  Poor — almost no evidence of this quality in the resume
+  0:    Not found — zero evidence in the resume
+
+Overall score = weighted sum of (parameter_score × weight / 10)
+Score is clamped to [0.0, 100.0] after receiving from LLM.
+
+  import json, re
+  from config import GROQ_API_KEY, RESUME_CHAR_LIMIT
+  from utils.logger import log_score, log_error, log_checkpoint
+  from utils.groq_client import chat_with_fallback
+
+  def score_all_resumes(resumes, parameters, company_name, job_profile, web_summary):
+      if not GROQ_API_KEY:
+          raise RuntimeError("GROQ_API_KEY is not set in .env file.")
+
+      param_lines = "\n".join(
+          f"- {p['name']} (weight: {p['weight']}%): {p['description']}" for p in parameters
+      )
+
+      candidate_blocks = ""
+      for i, resume in enumerate(resumes, 1):
+          text = resume["text"]
+          if len(text) > RESUME_CHAR_LIMIT:
+              text = text[:RESUME_CHAR_LIMIT] + "\n[...truncated for token limit...]"
+          candidate_blocks += f"\n--- CANDIDATE {i}: {resume['display_name']} ({resume['filename']}) ---\n"
+          candidate_blocks += text + "\n"
+
+      truncated = [r["display_name"] for r in resumes if len(r["text"]) > RESUME_CHAR_LIMIT]
+      log_checkpoint(
+          f"Batch Evaluation Started — {len(resumes)} resumes × {len(parameters)} parameters",
+          {
+              "resumes": [r["display_name"] for r in resumes],
+              "parameters": [f"{p['name']} ({p['weight']}%)" for p in parameters],
+              "char_limit_per_resume": RESUME_CHAR_LIMIT,
+              **({"truncated": truncated} if truncated else {}),
+          },
+      )
+
+      prompt = f"""You are a strict, senior HR director shortlisting candidates for a competitive role.
+  You are evaluating {len(resumes)} candidates SIMULTANEOUSLY and must rank them relative to each other.
+
+  Company: {company_name}
+  Job Profile: {job_profile}
+
+  Context about the company and role:
+  {web_summary}
+
+  Evaluation Parameters (with weights):
+  {param_lines}
+
+  CANDIDATES TO EVALUATE:
+  {candidate_blocks}
+
+  CRITICAL INSTRUCTIONS — READ CAREFULLY:
+  - Score EACH candidate on EVERY parameter out of 10 using this strict rubric:
+      * 9-10: Exceptional — directly matches or exceeds what the role demands
+      * 7-8: Good — meets most requirements with minor gaps
+      * 5-6: Average — partially meets requirements, notable gaps
+      * 3-4: Below average — significant missing requirements
+      * 1-2: Poor — almost no evidence of this quality in the resume
+      * 0: Not found — zero evidence of this parameter in the resume
+  - If a parameter is completely absent, score it 0 or 1. Do NOT assume or infer.
+  - Calculate each candidate's overall score out of 100 as weighted sum of (parameter_score × weight / 10).
+  - YOU MUST DIFFERENTIATE: No two candidates should have the same overall score.
+  - The score range MUST be spread: difference between highest and lowest must be at least 20 points.
+  - For each candidate write:
+      * 3 to 5 STRENGTHS — concrete positives (mention university name, CGPA, company names, certifications)
+      * 3 to 5 GAPS — specific missing requirements, weaknesses, or red flags for this role
+  - Return ONLY a valid JSON array — one object per candidate in the same order as presented.
+
+  Format:
+  [
+    {{
+      "candidate_index": 1,
+      "filename": "exact_filename.pdf",
+      "score": 87,
+      "parameter_scores": [
+        {{"name": "Parameter Name", "score": 9}},
+        ...
+      ],
+      "strengths": ["Strength with specific details like university name, CGPA, company name"],
+      "gaps": ["Specific gap with honest criticism relevant to this role"]
+    }},
+    ...
+  ]"""
+
+      last_error = None
+      for attempt in range(1, 4):
+          try:
+              raw = chat_with_fallback(
+                  messages=[{"role": "user", "content": prompt}], temperature=0.4
+              )
+              raw = _clean_json_array(raw)
+              results = json.loads(raw)
+              if not isinstance(results, list) or len(results) != len(resumes):
+                  raise ValueError(
+                      f"Expected {len(resumes)} results, got "
+                      f"{len(results) if isinstance(results, list) else 'non-list'}"
+                  )
+              scored = []
+              for resume, result in zip(resumes, results):
+                  score = max(0.0, min(100.0, float(result["score"])))
+                  strengths = result.get("strengths", [])
+                  gaps = result.get("gaps", [])
+                  if not isinstance(strengths, list): strengths = [strengths]
+                  if not isinstance(gaps, list): gaps = [gaps]
+                  parameter_scores = result.get("parameter_scores", [])
+                  log_score(resume["filename"], score, parameter_scores)
+                  scored.append({
+                      "filename": resume["filename"],
+                      "display_name": resume["display_name"],
+                      "score": score,
+                      "strengths": strengths,
+                      "gaps": gaps,
+                  })
+              return scored
+          except (json.JSONDecodeError, KeyError, ValueError) as e:
+              last_error = e
+              log_error(f"Batch Scoring JSON parse (attempt {attempt}/3)", e)
+              if attempt == 3: break
+          except RuntimeError as e:
+              log_error("Batch Scoring", e)
+              raise RuntimeError(f"Batch scoring failed: {e}") from e
+      raise RuntimeError(f"Batch scoring failed after 3 attempts: {last_error}") from last_error
+
+  def score_resume(resume, parameters, company_name, job_profile, web_summary):
+      """Single resume scorer. Kept for unit tests only. Use score_all_resumes() in production."""
+      if not GROQ_API_KEY:
+          raise RuntimeError("GROQ_API_KEY is not set in .env file.")
+      param_lines = "\n".join(
+          f"- {p['name']} (weight: {p['weight']}%): {p['description']}" for p in parameters
+      )
+      prompt = f"""You are a strict, senior HR director shortlisting candidates.
+
+  Company: {company_name}
+  Job Profile: {job_profile}
+  Context: {web_summary}
+  Evaluation Parameters: {param_lines}
+  Resume Text: \"\"\"{resume['text']}\"\"\"
+
+  Instructions:
+  - Score the candidate rigorously on EACH parameter out of 10.
+  - Calculate the overall weighted score out of 100.
+  - Write 3 to 5 specific STRENGTHS with concrete details.
+  - Write 3 to 5 specific GAPS with honest criticism.
+  - Return ONLY a valid JSON object. No explanation, no markdown.
+
+  Format:
+  {{
+    "score": 72,
+    "parameter_scores": [{{"name": "Parameter Name", "score": 7}}, ...],
+    "strengths": ["Strength 1", "Strength 2"],
+    "gaps": ["Gap 1", "Gap 2"]
+  }}"""
+
+      last_error = None
+      for attempt in range(1, 4):
+          try:
+              raw = chat_with_fallback(
+                  messages=[{"role": "user", "content": prompt}], temperature=0.2
+              )
+              raw = _clean_json_object(raw)
+              result = json.loads(raw)
+              score = max(0.0, min(100.0, float(result["score"])))
+              strengths = result.get("strengths", [])
+              gaps = result.get("gaps", [])
+              if not isinstance(strengths, list): strengths = [strengths]
+              if not isinstance(gaps, list): gaps = [gaps]
+              log_score(resume["filename"], score, result.get("parameter_scores", []))
+              return {
+                  "filename": resume["filename"],
+                  "display_name": resume["display_name"],
+                  "score": score,
+                  "strengths": strengths,
+                  "gaps": gaps,
+              }
+          except (json.JSONDecodeError, KeyError, ValueError) as e:
+              last_error = e
+              log_error(f"Resume Scoring JSON parse (attempt {attempt}/3)", e, {"file": resume["filename"]})
+              if attempt == 3: break
+          except Exception as e:
+              log_error("Resume Scoring", e, {"file": resume["filename"]})
+              raise RuntimeError(f"Failed to score '{resume['filename']}': {e}") from e
+      raise RuntimeError(f"Failed to score '{resume['filename']}' after 3 attempts: {last_error}") from last_error
+
+  def _strip_thinking(raw):
+      """Strip <think>...</think> blocks from reasoning models (QwQ, DeepSeek-R1)."""
+      return re.sub(r"<think>.*?</think>", "", raw, flags=re.DOTALL).strip()
+
+  def _clean_json_array(raw):
+      raw = _strip_thinking(raw)
+      if "```" in raw:
+          lines = raw.split("\n")
+          lines = [l for l in lines if not l.strip().startswith("```")]
+          raw = "\n".join(lines)
+      raw = raw.strip()
+      start = raw.find("[")
+      end = raw.rfind("]")
+      if start != -1 and end != -1 and end > start:
+          raw = raw[start:end + 1]
+      return raw.strip()
+
+  def _clean_json_object(raw):
+      raw = _strip_thinking(raw)
+      if "```" in raw:
+          lines = raw.split("\n")
+          lines = [l for l in lines if not l.strip().startswith("```")]
+          raw = "\n".join(lines)
+      raw = raw.strip()
+      start = raw.find("{")
+      end = raw.rfind("}")
+      if start != -1 and end != -1 and end > start:
+          raw = raw[start:end + 1]
+      return raw.strip()
+
+━━━ core/result_builder.py ━━━
+
+  def build_results(scored_resumes, shortlist_count):
+      """
+      Sorts by score descending. Top N get verdict=Selected, rest=Rejected.
+      Returns selected first, then rejected (order preserved for UI display).
+      """
+      sorted_resumes = sorted(scored_resumes, key=lambda r: r["score"], reverse=True)
+      results = []
+      for i, resume in enumerate(sorted_resumes):
+          verdict = "Selected" if i < shortlist_count else "Rejected"
+          results.append({
+              "filename": resume["filename"],
+              "display_name": resume["display_name"],
+              "score": resume["score"],
+              "strengths": resume.get("strengths", []),
+              "gaps": resume.get("gaps", []),
+              "verdict": verdict,
+          })
+      return results
+
+  def split_by_verdict(results):
+      selected = [r for r in results if r["verdict"] == "Selected"]
+      rejected = [r for r in results if r["verdict"] == "Rejected"]
+      return selected, rejected
+
+━━━ core/excel_exporter.py ━━━
+
+Generates an .xlsx file with two sheets.
+Filename format: shortlist_{slugified_company}_{slugified_role}.xlsx
+
+Sheet 1 — "Summary":
+  Columns: Display Name | Filename | Score (/100) | Verdict
+  Header: dark background (#1A1D2E), white bold text
+  Verdict cell: green font for Selected (#00C853), red for Rejected (#FF3D57)
+
+Sheet 2 — "Detailed Reasoning":
+  Columns: Display Name | Filename | Verdict | Plus Points / Why Selected | Gaps / Why Rejected
+  Strengths and gaps as bullet points (• prefix), wrap_text=True
+  Column widths: A=25, B=30, C=12, D=55, E=55
+
+  import io, re, openpyxl
+  from openpyxl.styles import Font, PatternFill, Alignment
+  from utils.logger import log_export
+
+  def _slugify(text):
+      text = text.lower().strip()
+      text = re.sub(r"[^\w\s-]", "", text)
+      text = re.sub(r"[\s]+", "_", text)
+      return text
+
+  def build_excel(results, company_name, job_profile):
+      wb = openpyxl.Workbook()
+      ws1 = wb.active
+      ws1.title = "Summary"
+
+      header_fill = PatternFill("solid", fgColor="1A1D2E")
+      header_font = Font(bold=True, color="FFFFFF")
+      selected_font = Font(color="00C853", bold=True)
+      rejected_font = Font(color="FF3D57", bold=True)
+
+      for col, h in enumerate(["Display Name", "Filename", "Score (/100)", "Verdict"], 1):
+          cell = ws1.cell(row=1, column=col, value=h)
+          cell.font = header_font
+          cell.fill = header_fill
+          cell.alignment = Alignment(horizontal="center")
+
+      for row, r in enumerate(results, 2):
+          ws1.cell(row=row, column=1, value=r["display_name"])
+          ws1.cell(row=row, column=2, value=r["filename"])
+          ws1.cell(row=row, column=3, value=r["score"])
+          verdict_cell = ws1.cell(row=row, column=4, value=r["verdict"])
+          verdict_cell.font = selected_font if r["verdict"] == "Selected" else rejected_font
+
+      for col in ws1.columns:
+          max_len = max(len(str(cell.value or "")) for cell in col)
+          ws1.column_dimensions[col[0].column_letter].width = max_len + 4
+
+      ws2 = wb.create_sheet(title="Detailed Reasoning")
+      for col, h in enumerate(
+          ["Display Name", "Filename", "Verdict", "Plus Points / Why Selected", "Gaps / Why Rejected"], 1
+      ):
+          cell = ws2.cell(row=1, column=col, value=h)
+          cell.font = header_font
+          cell.fill = header_fill
+          cell.alignment = Alignment(horizontal="center")
+
+      for row, r in enumerate(results, 2):
+          ws2.cell(row=row, column=1, value=r["display_name"])
+          ws2.cell(row=row, column=2, value=r["filename"])
+          verdict_cell = ws2.cell(row=row, column=3, value=r["verdict"])
+          verdict_cell.font = selected_font if r["verdict"] == "Selected" else rejected_font
+          s_cell = ws2.cell(row=row, column=4, value="\n".join(f"• {s}" for s in r.get("strengths", [])))
+          s_cell.alignment = Alignment(wrap_text=True)
+          g_cell = ws2.cell(row=row, column=5, value="\n".join(f"• {g}" for g in r.get("gaps", [])))
+          g_cell.alignment = Alignment(wrap_text=True)
+
+      for letter, width in zip("ABCDE", [25, 30, 12, 55, 55]):
+          ws2.column_dimensions[letter].width = width
+
+      filename = f"shortlist_{_slugify(company_name)}_{_slugify(job_profile)}.xlsx"
+      buffer = io.BytesIO()
+      wb.save(buffer)
+      buffer.seek(0)
+      log_export(filename)
+      return buffer.getvalue(), filename
+
+────────────────────────────────────────────────────────────────────────────────
+SECTION 7 — UI MODULES
+────────────────────────────────────────────────────────────────────────────────
+
+━━━ ui/styles.py ━━━
+
+Dark theme injected via st.markdown(..., unsafe_allow_html=True).
+
+Color palette:
+  Background:    #0E1117
+  Sidebar:       #1A1D2E
+  Card bg:       #1A1D2E
+  Card border:   #2A2D3E
+  Selected:      #00C853 (green)
+  Rejected:      #FF3D57 (red)
+  Accent blue:   #4F8EF7
+  Text:          #E0E0E0 / #C0C0C0
+  Error bg:      #2D0A0A, border #FF3D57, text #FF8A80
+  Info bg:       #0A1A2D, border #4F8EF7, text #90CAF9
+
+CSS classes:
+  .card                 — base card container
+  .card-selected        — 4px green left border
+  .card-rejected        — 4px red left border
+  .badge-selected       — green pill badge
+  .badge-rejected       — red pill badge
+  .score-chip           — blue score chip
+  .param-table          — evaluation parameters HTML table
+  .error-box            — error message container
+  .info-box             — info message container
+  .section-divider      — horizontal rule
+
+Streamlit overrides: buttons (#4F8EF7 background), file uploader, expanders.
+
+  def inject_styles():
+      import streamlit as st
+      st.markdown(DARK_THEME_CSS, unsafe_allow_html=True)
+
+━━━ ui/components.py ━━━
+
+  def render_parameters_table(parameters):
+      """Renders evaluation parameters as a styled HTML table (read-only, transparent)."""
+
+  def render_verdict_card(resume):
+      """
+      Renders one resume result card.
+      Format: ✓/✗  Display Name (filename.pdf)   SCORE/100   [SELECTED/REJECTED]
+      Selected: green icon, green score, green badge
+      Rejected: red icon, red score, red badge
+      """
+
+  def render_reasoning_expander(resume):
+      """
+      Collapsible expander per resume.
+      Selected resumes: shows 'Why Selected' header + strengths bullet list
+      Rejected resumes: shows 'Plus Points' header + strengths, then 'Why Rejected' + gaps
+      """
+
+  def render_error(message):
+      st.markdown(f'<div class="error-box">⚠️ {message}</div>', unsafe_allow_html=True)
+
+  def render_info(message):
+      st.markdown(f'<div class="info-box">ℹ️ {message}</div>', unsafe_allow_html=True)
+
+  def render_section_divider():
+      st.markdown('<hr class="section-divider">', unsafe_allow_html=True)
+
+  def render_progress_text(current, total):
+      st.markdown(f'<div class="info-box">⏳ Scoring resumes... <strong>{current}/{total}</strong></div>',
+                  unsafe_allow_html=True)
+
+────────────────────────────────────────────────────────────────────────────────
+SECTION 8 — MAIN APPLICATION (app.py)
+────────────────────────────────────────────────────────────────────────────────
+
+Layout:
+  - st.set_page_config(layout="wide")
+  - Sidebar: Step 1 (file upload) + Step 2 (job details + buttons)
+  - Main area: title + pipeline results
+
+SIDEBAR:
+  Step 1 — Upload Resumes
+    - st.file_uploader, type=["pdf"], accept_multiple_files=True
+    - On upload: validate_file_count → if fail, render_error and block
+    - On count OK: validate_pdfs → if any invalid, render_error per invalid file, block
+    - On all valid: st.success(f"✅ {N} valid PDFs uploaded.")
+    - Store validated_results in st.session_state["_validated_results"]
+
+  Section divider
+
+  Step 2 — Job Details
+    - company_name = st.text_input("Company Name")
+    - job_profile = st.text_input("Job Profile")
+    - shortlist_count = st.number_input("Number to Shortlist", min=1, max=MAX_RESUMES-1)
+    - Live validation: validate_shortlist_count and validate_text_inputs
+    - Errors shown inline, button disabled if any validation fails
+
+  Section divider
+
+  Buttons (full width, use_container_width=True):
+    - "🚀 Analyze Resumes" — disabled if all_inputs_ready is False
+    - "🔄 Reset / Start Over" — clears all session state and reruns
+
+MAIN AREA PIPELINE (when Analyze clicked and all inputs ready):
+  1. Reset session state (analysis_done, scored_resumes, final_results, etc.)
+  2. Create st.progress(0) bar — single bar updated through all stages
+  3. Stage: Web Search
+       progress 5% → "🔍 Searching web..."
+       Call search_company_and_role()
+       progress 20% → "✅ Web research complete."
+  4. Stage: Parameter Generation
+       progress 25% → "⚙️ Generating evaluation parameters..."
+       Call generate_parameters()
+       progress 45% → "✅ N parameters generated."
+  5. Stage: PDF Extraction
+       progress 50% → "📄 Extracting text from resumes..."
+       Call extract_all_texts()
+       progress 60% → "✅ Text extracted from N resumes."
+  6. Stage: Batch Scoring
+       progress 65% → "📊 Comparing all N resumes across M parameters..."
+       Call score_all_resumes()
+       progress 90% → "✅ All N resumes scored."
+  7. Finalize
+       progress 100% → "✅ Analysis complete!"
+       Call build_results(scored, shortlist_count)
+       Store results in session state
+  8. Display results:
+       st.subheader("⚙️ Evaluation Parameters Used")
+       render_parameters_table(parameters)
+       section divider
+       st.subheader("📊 Section 1 — Scoring Verdicts")
+       info box: "✅ Scoring complete — N/N resumes scored across M parameters."
+       for r in final_results: render_verdict_card(r)
+       section divider
+       st.subheader("📋 Section 2 — Detailed Reasoning")
+       for r in selected: render_reasoning_expander(r)
+       for r in rejected: render_reasoning_expander(r)
+       section divider
+       Build Excel and store in session state
+  9. On any exception: render_error(message) + st.stop()
+
+PERSIST RESULTS ACROSS RERUNS:
+  Use elif st.session_state.get("analysis_done") to re-render all results
+  from session state without re-running the pipeline.
+
+EXCEL DOWNLOAD (outside pipeline block, always rendered if excel_bytes in state):
+  st.download_button(label="📥 Download Results as Excel", ...)
+
+API KEY GUARD (at startup, before any UI):
+  Check GROQ_API_KEY and TAVILY_API_KEY. If missing, show error and st.stop().
+  GEMINI_API_KEY is optional (fallback) — do not block on it.
+
+SESSION STATE KEYS:
+  pdf_errors, extracted_resumes, parameters, scored_resumes, final_results,
+  analysis_done, excel_bytes, excel_filename, _validated_results
+
+────────────────────────────────────────────────────────────────────────────────
+SECTION 9 — TESTING
+────────────────────────────────────────────────────────────────────────────────
+
+76 tests across 8 test files. All LLM and web search calls are mocked.
+Always mock chat_with_fallback at the module level where it is imported:
+  @patch("core.parameter_generator.chat_with_fallback", return_value=json.dumps(VALID_PARAMS))
+  @patch("core.resume_scorer.chat_with_fallback", return_value=json.dumps(BATCH_RESPONSE))
+
+NEVER mock the Groq client directly.
+
+━━━ tests/conftest.py ━━━
+Fixtures:
+  sample_pdf_bytes      — valid in-memory PDF with text
+  empty_pdf_bytes       — valid PDF with no text
+  sample_resume_dict    — dict {filename, display_name, text, bytes, valid, message}
+  sample_parameters     — 3 parameters summing to 100
+  sample_scored_resumes — 4 resumes with scores 60/72/88/91, each with strengths+gaps
+
+━━━ test_validators.py ━━━ (17 tests)
+  TestValidateFileCount: valid_min, valid_max, valid_middle, below_min, zero, above_max
+  TestValidateShortlistCount: valid, equal_to_total, greater_than_total, zero, one_valid, one_of_one_invalid
+  TestValidateTextInputs: valid, empty_company, empty_role, whitespace_only, both_empty
+
+━━━ test_pdf_extractor.py ━━━ (12 tests)
+  TestValidatePdfs: valid_pdfs, corrupted_pdf, empty_file, mixed_valid_invalid, multiple_valid
+  TestExtractAllTexts: extracts_text, empty_pdf_raises, display_name_generated
+  TestMakeDisplayName: underscores, hyphens, plain, mixed
+
+━━━ test_web_searcher.py ━━━ (5 tests)
+  TestSearchCompanyAndRole: successful_search, returns_combined_string,
+  api_failure_raises, empty_results_handled, missing_api_key_raises
+  Mock: @patch("core.web_searcher.TavilyClient")
+
+━━━ test_result_builder.py ━━━ (7 tests)
+  TestBuildResults: top_n_selected, correct_top_n_by_score, selected_appear_first,
+  all_fields_present, shortlist_one, rejected_count
+  TestSplitByVerdict: split_correct
+
+━━━ test_excel_exporter.py ━━━ (11 tests)
+  TestBuildExcel: returns_bytes_and_filename, filename_format, has_two_sheets,
+  summary_sheet_has_all_resumes, reasoning_sheet_has_all_resumes,
+  reasoning_sheet_has_strengths_and_gaps_columns, verdict_in_summary
+  TestSlugify: spaces_to_underscores, lowercase, special_chars_removed, multiple_spaces
+
+━━━ test_parameter_generator.py ━━━ (10 tests)
+  TestGenerateParameters: returns_list, weights_sum_to_100, each_param_has_required_fields,
+  api_failure_raises, missing_api_key_raises
+  TestNormalizeWeights: already_100, rescales_to_100, zero_weight_raises
+  TestCleanJson: strips_markdown_fences, plain_json_unchanged
+
+━━━ test_resume_scorer.py ━━━ (13 tests)
+  TestScoreResume: returns_score_in_range, returns_strengths_and_gaps,
+  returns_filename_and_display_name, score_clamped_above_100, score_clamped_below_0,
+  api_failure_raises, missing_api_key_raises
+  TestScoreAllResumes: returns_correct_count, scores_are_different, all_fields_present,
+  scores_clamped, wrong_count_retries_and_raises, missing_api_key_raises
+
+━━━ test_full_pipeline.py ━━━ (1 end-to-end test)
+  Patches: core.web_searcher.TavilyClient, core.parameter_generator.chat_with_fallback,
+           core.resume_scorer.chat_with_fallback
+  Loads real PDFs from tests/test_mock_resumes/ or generates 3 in-memory PDFs
+  Tests: validate_pdfs → extract_all_texts → search_company_and_role →
+         generate_parameters → score_all_resumes → build_results → split_by_verdict → build_excel
+  Asserts: all steps produce correct output, scores 0-100, Excel non-empty with .xlsx extension
+
+────────────────────────────────────────────────────────────────────────────────
+SECTION 10 — DOCKER
+────────────────────────────────────────────────────────────────────────────────
+
+Dockerfile:
+  FROM python:3.11-slim
+  WORKDIR /app
+  COPY requirements.txt .
+  RUN pip install --no-cache-dir -r requirements.txt
+  COPY . .
+  EXPOSE 8501
+  CMD ["streamlit", "run", "app.py", "--server.port=8501", "--server.address=0.0.0.0"]
+
+docker-compose.yml:
+  version: "3.9"
+  services:
+    resume-shortlister:
+      build: .
+      ports:
+        - "8501:8501"
+      env_file:
+        - .env
+      volumes:
+        - .:/app
+
+────────────────────────────────────────────────────────────────────────────────
+SECTION 11 — KEY DESIGN RULES (do not violate these)
+────────────────────────────────────────────────────────────────────────────────
+
+1. BATCH SCORING ONLY. Never score resumes one by one in production.
+   Relative ranking is the entire point. Individual scoring causes score clustering.
+
+2. ALL LLM CALLS GO THROUGH chat_with_fallback(). Never instantiate Groq or
+   Gemini clients directly in core/ or ui/ modules.
+
+3. RESUME_CHAR_LIMIT = 2000 per resume in the batch prompt.
+   This keeps token counts within free-tier limits across all providers.
+   10 resumes × 2000 chars ≈ 5000 tokens for resume text + ~1500 prompt overhead.
+
+4. WEIGHT NORMALIZATION. Always normalize LLM-generated weights to sum to exactly
+   100 using proportional rescaling with last-element adjustment for rounding.
+
+5. THREE-ATTEMPT RETRY on JSON parse errors only (JSONDecodeError, ValueError, KeyError).
+   Any other exception propagates immediately — don't retry on LLM provider failures.
+
+6. STRIP <think> BLOCKS before JSON extraction for reasoning model compatibility.
+
+7. NO INDIVIDUAL SCORING FALLBACK. If all providers fail for batch scoring,
+   surface a clear error to the user. Never degrade to per-resume scoring.
+
+8. API KEY GUARD at app startup — block on missing GROQ_API_KEY and TAVILY_API_KEY.
+   GEMINI_API_KEY is optional; only used as last-resort fallback.
+
+9. SELECTED BEFORE REJECTED in all result lists. Sort by score descending, assign
+   verdict, then display selected group first, rejected group second.
+
+10. TERMINAL LOGGING IS COMPREHENSIVE. Every major step logs a checkpoint.
+    Every error logs type, message, and traceback. Score logs show visual bar charts.
+    UI is kept clean — no raw debug output in Streamlit.
+
+────────────────────────────────────────────────────────────────────────────────
+SECTION 12 — KNOWN PROVIDER LIMITATIONS (free tier)
+────────────────────────────────────────────────────────────────────────────────
+
+Groq (llama-3.3-70b-versatile):
+  - ~100k tokens per day on free tier
+  - High quality, handles large batch prompts
+  - 429 triggers automatic fallback to Gemini
+
+Google Gemini (gemini-2.5-flash):
+  - Get API key from aistudio.google.com (NOT Google Cloud Console)
+  - Google Cloud Console keys have limit=0 on the free tier
+  - 1M token context — handles any batch size
+  - Used as final fallback when Groq is rate-limited
+
+Models to avoid as fallbacks (they fail for different reasons):
+  - llama-3.1-8b-instant: 6000 TPM, too small, scores cluster at same value
+  - openai/gpt-oss-120b: returns empty content for large prompts (reasoning model)
+  - qwen/qwen3-32b: 413 too large for batch scoring; also wraps output in <think> tags
+  - deepseek-r1-distill-llama-70b: decommissioned on Groq
+  - llama3-70b-8192: decommissioned on Groq
+  - llama-3.1-70b-versatile: decommissioned on Groq
+
+================================================================================
+END OF MEGA PROMPT
+================================================================================

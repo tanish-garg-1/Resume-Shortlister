@@ -1,0 +1,14 @@
+.env
+resume_shortlister_venv/
+__pycache__/
+*.pyc
+*.pyo
+uploads/
+*.xlsx
+.DS_Store
+.pytest_cache/
+*.egg-info/
+dist/
+build/
+.venv/
+venv/
